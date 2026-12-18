@@ -15,7 +15,7 @@ jobs:
 
       - name: Create project files
         run: |
-          mkdir -p src/main/java/com/example/voicecontrol src/main/res/xml
+          mkdir -p src/main/java/com/example/voicecontrol src/main/res/xml src/main/res/values
           cat > settings.gradle.kts <<'EOF'
           pluginManagement {
               repositories {
@@ -102,6 +102,12 @@ jobs:
               </application>
           </manifest>
           EOF
+          cat > src/main/res/values/strings.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <resources>
+              <string name="service_description">ভয়েস কমান্ড দিয়ে ফোন চালাতে এই সার্ভিস দরকার</string>
+          </resources>
+          EOF
           cat > src/main/res/xml/accessibility_config.xml <<'EOF'
           <?xml version="1.0" encoding="utf-8"?>
           <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
@@ -109,7 +115,7 @@ jobs:
               android:accessibilityFeedbackType="feedbackGeneric"
               android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews"
               android:canRetrieveWindowContent="true"
-              android:description="ভয়েস কমান্ড দিয়ে ফোন চালাতে এই সার্ভিস দরকার"
+              android:description="@string/service_description"
               android:notificationTimeout="100" />
           EOF
           cat > src/main/java/com/example/voicecontrol/MainActivity.kt <<'EOF'
