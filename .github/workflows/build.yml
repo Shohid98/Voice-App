@@ -1,0 +1,548 @@
+name: Build Voice App
+
+on:
+  push:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Create project files
+        run: |
+          mkdir -p src/main/java/com/example/voicecontrol src/main/res/xml
+          cat > settings.gradle.kts <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "VoiceControl"
+          EOF
+          cat > build.gradle.kts <<'EOF'
+          plugins {
+              id("com.android.application") version "8.5.2"
+              id("org.jetbrains.kotlin.android") version "1.9.24"
+          }
+
+          android {
+              namespace = "com.example.voicecontrol"
+              compileSdk = 34
+
+              defaultConfig {
+                  applicationId = "com.example.voicecontrol"
+                  minSdk = 26
+                  targetSdk = 34
+                  versionCode = 1
+                  versionName = "1.0"
+              }
+              compileOptions {
+                  sourceCompatibility = JavaVersion.VERSION_17
+                  targetCompatibility = JavaVersion.VERSION_17
+              }
+              kotlinOptions {
+                  jvmTarget = "17"
+              }
+          }
+          EOF
+          cat > src/main/AndroidManifest.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+              <uses-permission android:name="android.permission.RECORD_AUDIO" />
+
+              <queries>
+                  <intent>
+                      <action android:name="android.intent.action.MAIN" />
+                      <category android:name="android.intent.category.LAUNCHER" />
+                  </intent>
+                  <intent>
+                      <action android:name="android.speech.RecognitionService" />
+                  </intent>
+              </queries>
+
+              <application
+                  android:label="ভয়েস কন্ট্রোল"
+                  android:theme="@android:style/Theme.DeviceDefault.Light">
+
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+
+                  <service
+                      android:name=".CommandService"
+                      android:exported="true"
+                      android:label="ভয়েস কন্ট্রোল"
+                      android:permission="android.permission.BIND_ACCESSIBILITY_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.accessibilityservice.AccessibilityService" />
+                      </intent-filter>
+                      <meta-data
+                          android:name="android.accessibilityservice"
+                          android:resource="@xml/accessibility_config" />
+                  </service>
+              </application>
+          </manifest>
+          EOF
+          cat > src/main/res/xml/accessibility_config.xml <<'EOF'
+          <?xml version="1.0" encoding="utf-8"?>
+          <accessibility-service xmlns:android="http://schemas.android.com/apk/res/android"
+              android:accessibilityEventTypes="typeWindowStateChanged"
+              android:accessibilityFeedbackType="feedbackGeneric"
+              android:accessibilityFlags="flagDefault|flagIncludeNotImportantViews"
+              android:canRetrieveWindowContent="true"
+              android:description="ভয়েস কমান্ড দিয়ে ফোন চালাতে এই সার্ভিস দরকার"
+              android:notificationTimeout="100" />
+          EOF
+          cat > src/main/java/com/example/voicecontrol/MainActivity.kt <<'EOF'
+          package com.example.voicecontrol
+
+          import android.Manifest
+          import android.app.Activity
+          import android.content.Intent
+          import android.net.Uri
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.widget.Button
+          import android.widget.LinearLayout
+          import android.widget.ScrollView
+          import android.widget.TextView
+
+          class MainActivity : Activity() {
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  val pad = (20 * resources.displayMetrics.density).toInt()
+                  val layout = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(pad, pad, pad, pad)
+                  }
+
+                  val title = TextView(this).apply {
+                      text = "ভয়েস কন্ট্রোল"
+                      textSize = 24f
+                  }
+                  layout.addView(title)
+
+                  fun addButton(label: String, action: () -> Unit) {
+                      val b = Button(this)
+                      b.text = label
+                      b.setOnClickListener { action() }
+                      layout.addView(b)
+                  }
+
+                  addButton("১. মাইক অনুমতি দিন") {
+                      requestPermissions(arrayOf(Manifest.permission.RECORD_AUDIO), 1)
+                  }
+                  addButton("২. অ্যাপের তথ্য খুলুন (Restricted settings অনুমতির জন্য)") {
+                      startActivity(
+                          Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.parse("package:" + packageName))
+                      )
+                  }
+                  addButton("৩. অ্যাক্সেসিবিলিটি চালু করুন") {
+                      startActivity(Intent(Settings.ACTION_ACCESSIBILITY_SETTINGS))
+                  }
+
+                  val help = TextView(this).apply {
+                      textSize = 16f
+                      setPadding(0, pad, 0, 0)
+                      text = "সব চালু হলে স্ক্রিনে একটি নীল 🎤 বাটন ভাসবে। বাটনে চাপ দিয়ে বলুন (ধরে টেনে সরানো যায়):\n\n" +
+                          "• ইউটিউব খোলো / ফেসবুক খোলো / ক্রোম খোলো\n" +
+                          "• সেটিংস খোলো\n" +
+                          "• ওয়াইফাই / ব্লুটুথ / ডিসপ্লে / সাউন্ড / ব্যাটারি / লোকেশন সেটিংস\n" +
+                          "• ট্যাপ করো ইনস্টল (স্ক্রিনের যেকোনো লেখায় চাপ)\n" +
+                          "• পিছনে যাও / হোমে যাও / রিসেন্ট অ্যাপস\n" +
+                          "• নোটিফিকেশন / কুইক সেটিংস\n" +
+                          "• স্ক্রল করো / উপরে স্ক্রল করো\n" +
+                          "• স্ক্রিনশট নাও / স্ক্রিন লক করো"
+                  }
+                  layout.addView(help)
+
+                  val scroll = ScrollView(this)
+                  scroll.addView(layout)
+                  setContentView(scroll)
+              }
+          }
+          EOF
+          cat > src/main/java/com/example/voicecontrol/CommandService.kt <<'EOF'
+          package com.example.voicecontrol
+
+          import android.Manifest
+          import android.accessibilityservice.AccessibilityService
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.graphics.Color
+          import android.graphics.PixelFormat
+          import android.graphics.drawable.GradientDrawable
+          import android.os.Bundle
+          import android.provider.Settings
+          import android.speech.RecognitionListener
+          import android.speech.RecognizerIntent
+          import android.speech.SpeechRecognizer
+          import android.view.Gravity
+          import android.view.MotionEvent
+          import android.view.WindowManager
+          import android.view.accessibility.AccessibilityEvent
+          import android.view.accessibility.AccessibilityNodeInfo
+          import android.widget.TextView
+          import android.widget.Toast
+          import java.util.Locale
+          import kotlin.math.abs
+
+          class CommandService : AccessibilityService() {
+
+              private var wm: WindowManager? = null
+              private var mic: TextView? = null
+              private var recognizer: SpeechRecognizer? = null
+
+              // বাংলা নাম -> অ্যাপের ইংরেজি নাম
+              private val appNames = mapOf(
+                  "ইউটিউব" to "youtube",
+                  "ফেসবুক" to "facebook",
+                  "হোয়াটসঅ্যাপ" to "whatsapp",
+                  "হোয়াটস অ্যাপ" to "whatsapp",
+                  "ক্রোম" to "chrome",
+                  "ক্যামেরা" to "camera",
+                  "গ্যালারি" to "gallery",
+                  "ম্যাসেঞ্জার" to "messenger",
+                  "মেসেঞ্জার" to "messenger",
+                  "জিমেইল" to "gmail",
+                  "ম্যাপ" to "maps",
+                  "প্লে স্টোর" to "play store",
+                  "ক্যালকুলেটর" to "calculator",
+                  "ঘড়ি" to "clock",
+                  "টেলিগ্রাম" to "telegram",
+                  "ইনস্টাগ্রাম" to "instagram",
+                  "টিকটক" to "tiktok",
+                  "গুগল" to "google",
+                  "ফোন" to "phone",
+                  "মেসেজ" to "messages",
+                  "ফাইল" to "files",
+                  "নোট" to "notes",
+                  "ক্যালেন্ডার" to "calendar",
+                  "ড্রাইভ" to "drive",
+                  "ইমো" to "imo",
+                  "বিকাশ" to "bkash",
+                  "নগদ" to "nagad"
+              )
+
+              private val settingsMap: List<Pair<List<String>, String>> = listOf(
+                  listOf("ওয়াইফাই", "ওয়াই ফাই", "wifi", "wi-fi") to Settings.ACTION_WIFI_SETTINGS,
+                  listOf("ব্লুটুথ", "bluetooth") to Settings.ACTION_BLUETOOTH_SETTINGS,
+                  listOf("ডিসপ্লে", "ব্রাইটনেস", "display", "brightness") to Settings.ACTION_DISPLAY_SETTINGS,
+                  listOf("সাউন্ড", "ভলিউম", "sound", "volume") to Settings.ACTION_SOUND_SETTINGS,
+                  listOf("ব্যাটারি", "battery") to Settings.ACTION_BATTERY_SAVER_SETTINGS,
+                  listOf("লোকেশন", "location") to Settings.ACTION_LOCATION_SOURCE_SETTINGS,
+                  listOf("এয়ারপ্লেন", "ফ্লাইট মোড", "airplane") to Settings.ACTION_AIRPLANE_MODE_SETTINGS,
+                  listOf("স্টোরেজ", "storage") to Settings.ACTION_INTERNAL_STORAGE_SETTINGS,
+                  listOf("অ্যাক্সেসিবিলিটি", "accessibility") to Settings.ACTION_ACCESSIBILITY_SETTINGS,
+                  listOf("ভাষা", "language") to Settings.ACTION_LOCALE_SETTINGS,
+                  listOf("মোবাইল ডেটা", "ইন্টারনেট", "নেটওয়ার্ক", "network") to Settings.ACTION_WIRELESS_SETTINGS
+              )
+
+              override fun onServiceConnected() {
+                  super.onServiceConnected()
+                  addMic()
+              }
+
+              override fun onAccessibilityEvent(event: AccessibilityEvent?) {}
+
+              override fun onInterrupt() {}
+
+              override fun onDestroy() {
+                  try {
+                      mic?.let { wm?.removeView(it) }
+                  } catch (e: Exception) {
+                  }
+                  recognizer?.destroy()
+                  super.onDestroy()
+              }
+
+              // ---------- ভাসমান মাইক বাটন ----------
+
+              private fun addMic() {
+                  wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
+                  val size = (64 * resources.displayMetrics.density).toInt()
+                  val tv = TextView(this)
+                  tv.text = "🎤"
+                  tv.textSize = 26f
+                  tv.gravity = Gravity.CENTER
+                  tv.background = GradientDrawable().apply {
+                      shape = GradientDrawable.OVAL
+                      setColor(Color.parseColor("#CC1565C0"))
+                  }
+                  val lp = WindowManager.LayoutParams(
+                      size, size,
+                      WindowManager.LayoutParams.TYPE_ACCESSIBILITY_OVERLAY,
+                      WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE,
+                      PixelFormat.TRANSLUCENT
+                  )
+                  lp.gravity = Gravity.TOP or Gravity.START
+                  lp.x = 0
+                  lp.y = 400
+
+                  var startX = 0
+                  var startY = 0
+                  var touchX = 0f
+                  var touchY = 0f
+                  var moved = false
+                  tv.setOnTouchListener { _, ev ->
+                      when (ev.action) {
+                          MotionEvent.ACTION_DOWN -> {
+                              startX = lp.x
+                              startY = lp.y
+                              touchX = ev.rawX
+                              touchY = ev.rawY
+                              moved = false
+                          }
+                          MotionEvent.ACTION_MOVE -> {
+                              val dx = ev.rawX - touchX
+                              val dy = ev.rawY - touchY
+                              if (abs(dx) > 10 || abs(dy) > 10) moved = true
+                              if (moved) {
+                                  lp.x = startX + dx.toInt()
+                                  lp.y = startY + dy.toInt()
+                                  wm?.updateViewLayout(tv, lp)
+                              }
+                          }
+                          MotionEvent.ACTION_UP -> {
+                              if (!moved) startListening()
+                          }
+                      }
+                      true
+                  }
+                  mic = tv
+                  wm?.addView(tv, lp)
+              }
+
+              private fun setMicColor(hex: String) {
+                  (mic?.background as? GradientDrawable)?.setColor(Color.parseColor(hex))
+              }
+
+              private fun toast(msg: String) {
+                  Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+              }
+
+              // ---------- ভয়েস শোনা ----------
+
+              private fun startListening() {
+                  if (checkSelfPermission(Manifest.permission.RECORD_AUDIO) != PackageManager.PERMISSION_GRANTED) {
+                      toast("আগে অ্যাপ খুলে মাইক অনুমতি দিন")
+                      return
+                  }
+                  if (!SpeechRecognizer.isRecognitionAvailable(this)) {
+                      toast("এই ফোনে ভয়েস রিকগনিশন নেই")
+                      return
+                  }
+                  recognizer?.destroy()
+                  val r = SpeechRecognizer.createSpeechRecognizer(this)
+                  r.setRecognitionListener(object : RecognitionListener {
+                      override fun onReadyForSpeech(params: Bundle?) {}
+                      override fun onBeginningOfSpeech() {}
+                      override fun onRmsChanged(rmsdB: Float) {}
+                      override fun onBufferReceived(buffer: ByteArray?) {}
+                      override fun onEndOfSpeech() {}
+                      override fun onPartialResults(partialResults: Bundle?) {}
+                      override fun onEvent(eventType: Int, params: Bundle?) {}
+
+                      override fun onError(error: Int) {
+                          setMicColor("#CC1565C0")
+                          toast("শুনতে পারিনি, আবার চাপুন")
+                      }
+
+                      override fun onResults(results: Bundle?) {
+                          setMicColor("#CC1565C0")
+                          val list = results?.getStringArrayList(SpeechRecognizer.RESULTS_RECOGNITION).orEmpty()
+                          if (list.isEmpty()) {
+                              toast("কিছু শুনতে পাইনি")
+                              return
+                          }
+                          for (s in list) {
+                              if (handle(s)) return
+                          }
+                          toast("বুঝতে পারিনি: " + list[0])
+                      }
+                  })
+                  recognizer = r
+                  val intent = Intent(RecognizerIntent.ACTION_RECOGNIZE_SPEECH).apply {
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE_MODEL, RecognizerIntent.LANGUAGE_MODEL_FREE_FORM)
+                      putExtra(RecognizerIntent.EXTRA_LANGUAGE, "bn-BD")
+                      putExtra(RecognizerIntent.EXTRA_MAX_RESULTS, 5)
+                  }
+                  setMicColor("#CCC62828")
+                  r.startListening(intent)
+              }
+
+              // ---------- কমান্ড বোঝা ----------
+
+              private fun has(t: String, vararg words: String): Boolean = words.any { t.contains(it) }
+
+              private fun handle(raw: String): Boolean {
+                  val t = raw.lowercase(Locale.ROOT).trim()
+                  if (t.isEmpty()) return false
+
+                  if (has(t, "পিছনে", "পেছনে", "ব্যাক", "back")) return act("পিছনে যাচ্ছি", GLOBAL_ACTION_BACK)
+                  if (has(t, "হোম", "home")) return act("হোমে যাচ্ছি", GLOBAL_ACTION_HOME)
+                  if (has(t, "রিসেন্ট", "recent")) return act("রিসেন্ট অ্যাপস", GLOBAL_ACTION_RECENTS)
+                  if (has(t, "কুইক সেটিং", "quick settings")) return act("কুইক সেটিংস", GLOBAL_ACTION_QUICK_SETTINGS)
+                  if (has(t, "নোটিফিকেশন", "notification")) return act("নোটিফিকেশন", GLOBAL_ACTION_NOTIFICATIONS)
+                  if (has(t, "স্ক্রিনশট", "screenshot")) return act("স্ক্রিনশট", GLOBAL_ACTION_TAKE_SCREENSHOT)
+                  if (has(t, "স্ক্রিন লক", "ফোন লক", "lock screen", "lock phone")) return act("লক করছি", GLOBAL_ACTION_LOCK_SCREEN)
+
+                  if (tap(t)) return true
+                  if (scroll(t)) return true
+
+                  for ((keys, action) in settingsMap) {
+                      if (has(t, *keys.toTypedArray())) return openSettings(action)
+                  }
+                  if (has(t, "সেটিং", "setting")) return openSettings(Settings.ACTION_SETTINGS)
+
+                  return openApp(t)
+              }
+
+              private fun act(msg: String, action: Int): Boolean {
+                  toast(msg)
+                  performGlobalAction(action)
+                  return true
+              }
+
+              private fun openSettings(action: String): Boolean {
+                  try {
+                      val i = Intent(action)
+                      i.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                      startActivity(i)
+                      toast("সেটিংস খুলছি")
+                  } catch (e: Exception) {
+                      toast("সেটিংস খুলতে পারিনি")
+                  }
+                  return true
+              }
+
+              private fun openApp(t: String): Boolean {
+                  val openWords = has(t, "খোলো", "খুলো", "খুলুন", "ওপেন", "open", "চালাও", "চালু", "পাঠাও", "যাও", "দেখাও")
+                  val shortText = t.split(" ").filter { it.isNotBlank() }.size <= 2
+                  if (!openWords && !shortText) return false
+
+                  val pm = packageManager
+                  val launcher = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+                  val apps = pm.queryIntentActivities(launcher, 0)
+                  val want = appNames.filter { t.contains(it.key) }.values.toList()
+
+                  var bestPkg: String? = null
+                  var bestLabel = ""
+                  var bestScore = 0
+                  for (ri in apps) {
+                      val label = ri.loadLabel(pm).toString().lowercase(Locale.ROOT)
+                      var score = 0
+                      for (w in want) {
+                          if (label.contains(w)) score++
+                      }
+                      if (label.length >= 3 && t.contains(label)) score += 2
+                      if (score == 0) continue
+                      if (score > bestScore || (score == bestScore && label.length < bestLabel.length)) {
+                          bestScore = score
+                          bestLabel = label
+                          bestPkg = ri.activityInfo.packageName
+                      }
+                  }
+                  val pkg = bestPkg ?: return false
+                  val intent = pm.getLaunchIntentForPackage(pkg) ?: return false
+                  intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                  startActivity(intent)
+                  toast(bestLabel + " খুলছি")
+                  return true
+              }
+
+              private fun tap(t: String): Boolean {
+                  val verbs = listOf("ট্যাপ", "ক্লিক", "চাপ", "প্রেস", "tap", "click", "press")
+                  val verb = verbs.firstOrNull { t.contains(it) } ?: return false
+                  val fillers = setOf("করো", "কর", "করুন", "দাও", "দিন", "the", "on", "বাটন", "বাটনে", "button", "এ", "তে")
+                  val target = t.replace(verb, " ")
+                      .split(" ")
+                      .filter { it.isNotBlank() && it !in fillers }
+                      .joinToString(" ")
+                  if (target.isEmpty()) {
+                      toast("কোথায় ট্যাপ করব বলুন")
+                      return true
+                  }
+                  val root = rootInActiveWindow
+                  if (root == null) {
+                      toast("স্ক্রিন পড়তে পারছি না")
+                      return true
+                  }
+                  val nodes = root.findAccessibilityNodeInfosByText(target)
+                  for (n in nodes) {
+                      var c: AccessibilityNodeInfo? = n
+                      while (c != null && !c.isClickable) c = c.parent
+                      if (c != null && c.performAction(AccessibilityNodeInfo.ACTION_CLICK)) {
+                          toast("ট্যাপ: " + target)
+                          return true
+                      }
+                  }
+                  toast("স্ক্রিনে পাইনি: " + target)
+                  return true
+              }
+
+              private fun scroll(t: String): Boolean {
+                  if (!has(t, "স্ক্রল", "scroll")) return false
+                  val up = has(t, "উপরে", "উপর", "up")
+                  val node = findScrollable(rootInActiveWindow)
+                  if (node == null) {
+                      toast("স্ক্রল করার জায়গা পাইনি")
+                      return true
+                  }
+                  node.performAction(
+                      if (up) AccessibilityNodeInfo.ACTION_SCROLL_BACKWARD else AccessibilityNodeInfo.ACTION_SCROLL_FORWARD
+                  )
+                  return true
+              }
+
+              private fun findScrollable(n: AccessibilityNodeInfo?): AccessibilityNodeInfo? {
+                  if (n == null) return null
+                  if (n.isScrollable) return n
+                  for (i in 0 until n.childCount) {
+                      val r = findScrollable(n.getChild(i))
+                      if (r != null) return r
+                  }
+                  return null
+              }
+          }
+          EOF
+
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: 8.9
+
+      - name: Build APK
+        run: gradle assembleDebug --no-daemon
+
+      - name: Publish APK to Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: build-${{ github.run_number }}
+          name: Voice Control build ${{ github.run_number }}
+          files: build/outputs/apk/debug/*.apk
