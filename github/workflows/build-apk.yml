@@ -1,0 +1,475 @@
+name: Build Calling Redial APK
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main, master]
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - name: Set up Gradle
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+
+      # সব Android source code এই workflow নিজেই তৈরি করবে।
+      - name: Generate Android project
+        shell: bash
+        run: |
+          mkdir -p app/src/main/java/com/example/callingredial
+
+          cat > settings.gradle <<'EOF'
+          pluginManagement {
+              repositories {
+                  google()
+                  mavenCentral()
+                  gradlePluginPortal()
+              }
+          }
+          dependencyResolutionManagement {
+              repositoriesMode.set(RepositoriesMode.FAIL_ON_PROJECT_REPOS)
+              repositories {
+                  google()
+                  mavenCentral()
+              }
+          }
+          rootProject.name = "CallingRedial"
+          include(":app")
+          EOF
+
+          cat > build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application' version '8.7.3' apply false
+              id 'org.jetbrains.kotlin.android' version '2.0.21' apply false
+          }
+          EOF
+
+          cat > gradle.properties <<'EOF'
+          org.gradle.jvmargs=-Xmx2048m -Dfile.encoding=UTF-8
+          android.useAndroidX=true
+          kotlin.code.style=official
+          EOF
+
+          cat > app/build.gradle <<'EOF'
+          plugins {
+              id 'com.android.application'
+              id 'org.jetbrains.kotlin.android'
+          }
+
+          android {
+              namespace 'com.example.callingredial'
+              compileSdk 35
+
+              defaultConfig {
+                  applicationId 'com.example.callingredial'
+                  minSdk 26
+                  targetSdk 32
+                  versionCode 1
+                  versionName '1.0.0'
+              }
+          }
+          EOF
+
+          cat > app/src/main/AndroidManifest.xml <<'EOF'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.CALL_PHONE" />
+              <uses-permission android:name="android.permission.READ_PHONE_STATE" />
+              <uses-feature android:name="android.hardware.telephony" android:required="false" />
+              <application
+                  android:allowBackup="false"
+                  android:label="Calling Redial"
+                  android:theme="@android:style/Theme.Material.Light.NoActionBar"
+                  android:supportsRtl="true">
+                  <activity
+                      android:name=".MainActivity"
+                      android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+              </application>
+          </manifest>
+          EOF
+
+          cat > app/src/main/java/com/example/callingredial/MainActivity.kt <<'EOF'
+          package com.example.callingredial
+
+          import android.Manifest
+          import android.app.Activity
+          import android.app.AlertDialog
+          import android.content.ContentValues
+          import android.content.Context
+          import android.content.Intent
+          import android.content.pm.PackageManager
+          import android.database.sqlite.SQLiteDatabase
+          import android.database.sqlite.SQLiteOpenHelper
+          import android.graphics.Color
+          import android.graphics.Typeface
+          import android.graphics.drawable.GradientDrawable
+          import android.net.Uri
+          import android.os.Bundle
+          import android.os.Handler
+          import android.os.Looper
+          import android.telephony.PhoneStateListener
+          import android.telephony.TelephonyManager
+          import android.view.Gravity
+          import android.widget.*
+
+          data class SavedContact(val id: Long, val name: String, val number: String, val note: String)
+
+          class ContactDb(context: Context) : SQLiteOpenHelper(context, "saved_contacts.db", null, 1) {
+              override fun onCreate(db: SQLiteDatabase) {
+                  db.execSQL("CREATE TABLE contacts(id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, number TEXT NOT NULL, note TEXT NOT NULL DEFAULT '')")
+              }
+              override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {}
+              fun all(): List<SavedContact> {
+                  val result = mutableListOf<SavedContact>()
+                  readableDatabase.rawQuery("SELECT id,name,number,note FROM contacts ORDER BY name COLLATE NOCASE", null).use { c ->
+                      while (c.moveToNext()) result.add(SavedContact(c.getLong(0), c.getString(1), c.getString(2), c.getString(3)))
+                  }
+                  return result
+              }
+              fun save(id: Long?, name: String, number: String, note: String) {
+                  val values = ContentValues().apply {
+                      put("name", name); put("number", number); put("note", note)
+                  }
+                  if (id == null) writableDatabase.insert("contacts", null, values)
+                  else writableDatabase.update("contacts", values, "id=?", arrayOf(id.toString()))
+              }
+              fun delete(id: Long) {
+                  writableDatabase.delete("contacts", "id=?", arrayOf(id.toString()))
+              }
+          }
+
+          class MainActivity : Activity() {
+              private lateinit var db: ContactDb
+              private lateinit var contactList: LinearLayout
+              private lateinit var status: TextView
+              private lateinit var telephony: TelephonyManager
+              private val handler = Handler(Looper.getMainLooper())
+              private var redialOn = false
+              private var numberToRedial = ""
+              private var intervalSeconds = 5L
+              private var attempts = 0
+              private var callWasActive = false
+              private var listenerOn = false
+              private var retryTask: Runnable? = null
+
+              @Suppress("DEPRECATION")
+              private val callListener = object : PhoneStateListener() {
+                  override fun onCallStateChanged(state: Int, phoneNumber: String?) {
+                      if (!redialOn) return
+                      when (state) {
+                          TelephonyManager.CALL_STATE_OFFHOOK -> callWasActive = true
+                          TelephonyManager.CALL_STATE_IDLE -> {
+                              if (callWasActive) {
+                                  callWasActive = false
+                                  scheduleNextCall()
+                              }
+                          }
+                      }
+                  }
+              }
+
+              override fun onCreate(savedInstanceState: Bundle?) {
+                  super.onCreate(savedInstanceState)
+                  db = ContactDb(this)
+                  telephony = getSystemService(TELEPHONY_SERVICE) as TelephonyManager
+                  makeScreen()
+                  askPermissions()
+              }
+
+              private fun rounded(color: Int, radius: Float = 24f) =
+                  GradientDrawable().apply { setColor(color); cornerRadius = radius }
+
+              private fun label(text: String, size: Float, color: Int, bold: Boolean = false) =
+                  TextView(this).apply {
+                      this.text = text
+                      textSize = size
+                      setTextColor(color)
+                      if (bold) setTypeface(null, Typeface.BOLD)
+                  }
+
+              private fun actionButton(text: String, color: Int, action: () -> Unit) =
+                  Button(this).apply {
+                      this.text = text
+                      textSize = 16f
+                      isAllCaps = false
+                      setTextColor(Color.WHITE)
+                      background = rounded(color, 40f)
+                      setOnClickListener { action() }
+                  }
+
+              private fun makeScreen() {
+                  val root = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(18, 22, 18, 16)
+                      setBackgroundColor(Color.rgb(8, 35, 91))
+                  }
+                  root.addView(label("☎  Calling Redial", 27f, Color.WHITE, true))
+                  root.addView(label("সহজে কল করুন • প্রয়োজন হলে আবার কল", 14f, Color.WHITE).apply {
+                      setPadding(2, 4, 0, 18)
+                  })
+                  root.addView(actionButton("＋  নতুন নাম্বার দিয়ে কল", Color.rgb(10, 185, 88)) {
+                      editContact(null, callAfterSave = true)
+                  }, LinearLayout.LayoutParams(-1, 58).apply { bottomMargin = 12 })
+                  root.addView(label("সেভড কন্টাক্ট", 21f, Color.WHITE, true).apply {
+                      setPadding(2, 14, 0, 12)
+                  })
+                  val scroll = ScrollView(this)
+                  contactList = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
+                  scroll.addView(contactList)
+                  root.addView(scroll, LinearLayout.LayoutParams(-1, 0, 1f))
+                  root.addView(actionButton("⚙  Redial সেটিংস", Color.rgb(26, 104, 220)) {
+                      showSettings()
+                  }, LinearLayout.LayoutParams(-1, 54).apply { topMargin = 12 })
+                  status = label("Redial বন্ধ আছে", 14f, Color.WHITE).apply {
+                      gravity = Gravity.CENTER
+                      setPadding(4, 10, 4, 2)
+                  }
+                  root.addView(status)
+                  setContentView(root)
+                  refreshContacts()
+              }
+
+              private fun refreshContacts() {
+                  contactList.removeAllViews()
+                  val contacts = db.all()
+                  if (contacts.isEmpty()) {
+                      contactList.addView(label("এখনো কোনো নাম্বার সেভ করা হয়নি।\n＋ নতুন নাম্বার দিয়ে কল চাপুন।", 17f, Color.WHITE).apply {
+                          gravity = Gravity.CENTER
+                          setPadding(16, 40, 16, 40)
+                      })
+                  }
+                  val colors = intArrayOf(0xff2469e8.toInt(), 0xff13a96b.toInt(), 0xff8b45d9.toInt(), 0xffe99b17.toInt())
+                  contacts.forEachIndexed { index, contact ->
+                      val card = LinearLayout(this).apply {
+                          orientation = LinearLayout.HORIZONTAL
+                          gravity = Gravity.CENTER_VERTICAL
+                          setPadding(14, 12, 12, 12)
+                          background = rounded(Color.WHITE, 28f)
+                          isClickable = true
+                          setOnClickListener { showContactActions(contact) }
+                      }
+                      val avatar = TextView(this).apply {
+                          text = contact.name.trim().take(1).uppercase()
+                          textSize = 22f
+                          setTextColor(Color.WHITE)
+                          gravity = Gravity.CENTER
+                          background = rounded(colors[index % colors.size], 60f)
+                      }
+                      card.addView(avatar, LinearLayout.LayoutParams(48, 48))
+                      val info = LinearLayout(this).apply {
+                          orientation = LinearLayout.VERTICAL
+                          setPadding(12, 0, 4, 0)
+                      }
+                      info.addView(label(contact.name, 18f, Color.rgb(15, 30, 60), true))
+                      info.addView(label(contact.number, 15f, Color.rgb(55, 70, 95)))
+                      if (contact.note.isNotBlank()) info.addView(label(contact.note, 12f, Color.GRAY))
+                      card.addView(info, LinearLayout.LayoutParams(0, -2, 1f))
+                      val call = TextView(this).apply {
+                          text = "☎"
+                          textSize = 25f
+                          gravity = Gravity.CENTER
+                          setTextColor(Color.WHITE)
+                          background = rounded(0xff12a957.toInt(), 60f)
+                          setOnClickListener { startRedial(contact.number, intervalSeconds, false) }
+                      }
+                      card.addView(call, LinearLayout.LayoutParams(48, 48))
+                      contactList.addView(card, LinearLayout.LayoutParams(-1, -2).apply {
+                          bottomMargin = 10
+                      })
+                  }
+              }
+
+              private fun editContact(existing: SavedContact?, callAfterSave: Boolean = false) {
+                  val panel = LinearLayout(this).apply {
+                      orientation = LinearLayout.VERTICAL
+                      setPadding(20, 8, 20, 0)
+                  }
+                  val name = EditText(this).apply {
+                      hint = "নাম লিখুন"
+                      setText(existing?.name ?: "")
+                  }
+                  val number = EditText(this).apply {
+                      hint = "মোবাইল নাম্বার"
+                      inputType = android.text.InputType.TYPE_CLASS_PHONE
+                      setText(existing?.number ?: "")
+                  }
+                  val note = EditText(this).apply {
+                      hint = "বিবরণ (ঐচ্ছিক)"
+                      setText(existing?.note ?: "")
+                  }
+                  panel.addView(name); panel.addView(number); panel.addView(note)
+                  AlertDialog.Builder(this)
+                      .setTitle(if (existing == null) "নতুন কন্টাক্ট" else "কন্টাক্ট পরিবর্তন")
+                      .setView(panel)
+                      .setPositiveButton("সেভ") { _, _ ->
+                          val n = name.text.toString().trim()
+                          val p = number.text.toString().trim()
+                          if (n.isBlank() || p.isBlank()) toast("নাম ও নাম্বার লিখুন")
+                          else {
+                              db.save(existing?.id, n, p, note.text.toString().trim())
+                              refreshContacts()
+                              if (callAfterSave) startRedial(p, intervalSeconds, false)
+                          }
+                      }
+                      .setNegativeButton("বাতিল", null)
+                      .show()
+              }
+
+              private fun showContactActions(contact: SavedContact) {
+                  AlertDialog.Builder(this)
+                      .setTitle(contact.name)
+                      .setMessage(contact.number)
+                      .setItems(arrayOf("📞 এখনই কল করুন", "🔁 Redial অপশন", "✏ নাম্বার / তথ্য পরিবর্তন", "🗑 কন্টাক্ট ডিলিট", "বন্ধ")) { _, choice ->
+                          when (choice) {
+                              0 -> startRedial(contact.number, intervalSeconds, false)
+                              1 -> showContactRedial(contact)
+                              2 -> editContact(contact)
+                              3 -> AlertDialog.Builder(this)
+                                  .setMessage("এই কন্টাক্টটি ডিলিট করবেন?")
+                                  .setPositiveButton("ডিলিট") { _, _ ->
+                                      db.delete(contact.id)
+                                      refreshContacts()
+                                  }
+                                  .setNegativeButton("বাতিল", null)
+                                  .show()
+                          }
+                      }
+                      .show()
+              }
+
+              private fun showContactRedial(contact: SavedContact) {
+                  val input = EditText(this).apply {
+                      inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                      setText(intervalSeconds.toString())
+                      hint = "সেকেন্ড (কমপক্ষে ১)"
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("${contact.name} — Redial সময়")
+                      .setMessage("কত সেকেন্ড পর আবার কল করবে?")
+                      .setView(input)
+                      .setPositiveButton("Redial শুরু") { _, _ ->
+                          val seconds = input.text.toString().toLongOrNull()
+                          if (seconds == null || seconds < 1) toast("কমপক্ষে ১ সেকেন্ড লিখুন")
+                          else startRedial(contact.number, seconds.coerceAtMost(3600))
+                      }
+                      .setNegativeButton("বাতিল", null)
+                      .show()
+              }
+
+              private fun showSettings() {
+                  val input = EditText(this).apply {
+                      inputType = android.text.InputType.TYPE_CLASS_NUMBER
+                      setText(intervalSeconds.toString())
+                  }
+                  AlertDialog.Builder(this)
+                      .setTitle("Redial সেটিংস")
+                      .setMessage("প্রতি কত সেকেন্ড পর আবার কল করবে? (১–৩৬০০)")
+                      .setView(input)
+                      .setPositiveButton("সেভ") { _, _ ->
+                          val seconds = input.text.toString().toLongOrNull()
+                          if (seconds == null || seconds < 1) toast("কমপক্ষে ১ সেকেন্ড লিখুন")
+                          else {
+                              intervalSeconds = seconds.coerceAtMost(3600)
+                              toast("সময় সেভ হয়েছে: $intervalSeconds সেকেন্ড")
+                          }
+                      }
+                      .setNeutralButton("Redial বন্ধ করুন") { _, _ -> stopRedial() }
+                      .setNegativeButton("বাতিল", null)
+                      .show()
+              }
+
+              private fun askPermissions() {
+                  val required = arrayOf(Manifest.permission.CALL_PHONE, Manifest.permission.READ_PHONE_STATE)
+                      .filter { checkSelfPermission(it) != PackageManager.PERMISSION_GRANTED }
+                  if (required.isNotEmpty()) requestPermissions(required.toTypedArray(), 100)
+              }
+
+              private fun startRedial(number: String, seconds: Long, repeat: Boolean = true) {
+                  if (checkSelfPermission(Manifest.permission.CALL_PHONE) != PackageManager.PERMISSION_GRANTED ||
+                      checkSelfPermission(Manifest.permission.READ_PHONE_STATE) != PackageManager.PERMISSION_GRANTED) {
+                      askPermissions()
+                      toast("কলের অনুমতি দিন, তারপর আবার চেষ্টা করুন")
+                      return
+                  }
+                  numberToRedial = number
+                  intervalSeconds = seconds.coerceAtLeast(1)
+                  attempts = 0
+                  redialOn = repeat
+                  callWasActive = false
+                  if (repeat && !listenerOn) {
+                      @Suppress("DEPRECATION")
+                      telephony.listen(callListener, PhoneStateListener.LISTEN_CALL_STATE)
+                      listenerOn = true
+                  }
+                  dial()
+                  status.text = if (repeat) "Redial চালু • $numberToRedial • প্রতি $intervalSeconds সেকেন্ড" else "কল করা হচ্ছে: $numberToRedial"
+              }
+
+              private fun dial() {
+                  if (numberToRedial.isBlank()) return
+                  attempts++
+                  try {
+                      startActivity(Intent(Intent.ACTION_CALL, Uri.parse("tel:${Uri.encode(numberToRedial)}")))
+                  } catch (error: Exception) {
+                      redialOn = false
+                      status.text = "কল শুরু করা যায়নি। অনুমতি ও নেটওয়ার্ক পরীক্ষা করুন।"
+                      toast("কল করা যায়নি")
+                  }
+              }
+
+              private fun scheduleNextCall() {
+                  if (!redialOn) return
+                  retryTask?.let { handler.removeCallbacks(it) }
+                  status.text = "কল শেষ • চেষ্টা $attempts • $intervalSeconds সেকেন্ড পর আবার কল"
+                  retryTask = Runnable {
+                      if (redialOn) dial()
+                  }
+                  handler.postDelayed(retryTask!!, intervalSeconds * 1000L)
+              }
+
+              private fun stopRedial() {
+                  redialOn = false
+                  retryTask?.let { handler.removeCallbacks(it) }
+                  retryTask = null
+                  status.text = "Redial বন্ধ আছে"
+              }
+
+              private fun toast(message: String) =
+                  Toast.makeText(this, message, Toast.LENGTH_SHORT).show()
+
+              override fun onDestroy() {
+                  stopRedial()
+                  if (listenerOn) {
+                      @Suppress("DEPRECATION")
+                      telephony.listen(callListener, PhoneStateListener.LISTEN_NONE)
+                  }
+                  db.close()
+                  super.onDestroy()
+              }
+          }
+          EOF
+
+      - name: Build APK
+        run: gradle assembleDebug
+
+      - name: Upload APK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: Calling-Redial-APK
+          path: app/build/outputs/apk/debug/app-debug.apk
+          if-no-files-found: error
